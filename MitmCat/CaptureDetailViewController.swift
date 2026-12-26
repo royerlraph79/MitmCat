@@ -120,9 +120,20 @@ final class CaptureDetailViewController: UIViewController {
             self.toast.copy(self.capture.detailText, label: "Copied Full Report")
         }
 
+        let harAction = UIAction(title: "Export as HAR", image: UIImage(systemName: "arrow.down.doc")) { [weak self] _ in
+            guard let self else { return }
+            self.presentHARExport(
+                captures: [self.capture],
+                fileName: HARFileName.forCapture(self.capture),
+                store: self.store,
+                barButtonItem: self.moreBarItem
+            )
+        }
+
         return UIMenu(children: [
             UIMenu(options: .displayInline, children: [favAction]),
             UIMenu(options: .displayInline, children: copyActions),
+            UIMenu(options: .displayInline, children: [harAction]),
             reportAction,
         ])
     }

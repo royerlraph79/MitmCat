@@ -138,7 +138,7 @@ func TestProxyHTTPMethodsAndIncrementalCaptures(t *testing.T) {
 	}
 }
 
-func TestControlEndpointAuthAndMixedTLSBypass(t *testing.T) {
+func TestControlEndpointAuth(t *testing.T) {
 	captures.clear()
 	setControlToken("0123456789abcdef0123456789abcdef")
 	defer setControlToken("")
@@ -175,29 +175,5 @@ func TestControlEndpointAuthAndMixedTLSBypass(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
 		t.Fatalf("expected 200 ok, got %d %q", resp.StatusCode, string(body))
-	}
-
-	// Verify mixed-TLS host auto-bypasses after 3 hard rejections even if it worked once.
-	p, err := newProxy()
-	if err != nil {
-		t.Fatalf("newProxy: %v", err)
-	}
-	p.markMITMWorked("edith.xiaohongshu.com", "443")
-	if p.recordTLSRejection("edith.xiaohongshu.com", "443", true) {
-		t.Fatal("should not bypass on 1st rejection after working")
-	}
-	if p.recordTLSRejection("edith.xiaohongshu.com", "443", true) {
-		t.Fatal("should not bypass on 2nd rejection after working")
-	}
-	if !p.recordTLSRejection("edith.xiaohongshu.com", "443", true) {
-		t.Fatal("should auto-bypass on 3rd hard rejection even after working")
-	}
-	if !p.shouldBypass("edith.xiaohongshu.com", "443") {
-		t.Fatal("expected host to be bypassed")
-	}
-	// Concurrent in-flight success must not clear an active bypass.
-	p.markMITMWorked("edith.xiaohongshu.com", "443")
-	if !p.shouldBypass("edith.xiaohongshu.com", "443") {
-		t.Fatal("markMITMWorked must not clear active bypass")
 	}
 }

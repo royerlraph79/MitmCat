@@ -12,8 +12,8 @@ import (
 )
 
 var (
-	cAPIMu    sync.Mutex
-	memOnce   sync.Once
+	cAPIMu  sync.Mutex
+	memOnce sync.Once
 )
 
 func configureExtensionMemory() {
@@ -31,6 +31,23 @@ func mitmcat_set_control_token(token *C.char) {
 		return
 	}
 	setControlToken(C.GoString(token))
+}
+
+// mitmcat_set_dirs selects the persistent directory for the CA and the
+// disposable directory for captured bodies. Call it before mitmcat_start.
+//
+//export mitmcat_set_dirs
+func mitmcat_set_dirs(data *C.char, spool *C.char) C.int {
+	if data != nil {
+		setDataDir(C.GoString(data))
+	}
+	if spool != nil {
+		if err := captures.setDir(C.GoString(spool)); err != nil {
+			logf("capture spool unavailable: %v; keeping previews only", err)
+			return -1
+		}
+	}
+	return 0
 }
 
 //export mitmcat_start
@@ -68,6 +85,27 @@ func mitmcat_captures_json() *C.char {
 //export mitmcat_captures_since_json
 func mitmcat_captures_since_json(afterID C.longlong) *C.char {
 	return C.CString(capturesSinceJSON(int64(afterID)))
+}
+
+// mitmcat_body_chunk returns a malloc'd buffer: one status byte (1 = found),
+// then up to 256 KiB of the body. Release it with mitmcat_free_string.
+//
+//export mitmcat_body_chunk
+func mitmcat_body_chunk(id C.longlong, part *C.char, offset C.longlong, outLen *C.longlong) *C.char {
+	reply := bodyChunkReply(int64(id), C.GoString(part), int64(offset))
+	*outLen = C.longlong(len(reply))
+	return (*C.char)(C.CBytes(reply))
+}
+
+//export mitmcat_ca_pem
+func mitmcat_ca_pem() *C.char {
+	serverMu.Lock()
+	inst := activeServer
+	serverMu.Unlock()
+	if inst == nil {
+		return C.CString("")
+	}
+	return C.CString(inst.proxy.ca.certPEM())
 }
 
 //export mitmcat_clear_captures
