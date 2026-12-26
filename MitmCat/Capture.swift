@@ -17,12 +17,57 @@ struct Capture: Codable, Identifiable, Hashable {
     let respPreview: String
     let error: String?
 
+    // Added by the TikTok-inspection work. All optional so sessions saved by
+    // earlier builds still decode.
+    let startedAt: String? = nil
+    let url: String? = nil
+    let statusText: String? = nil
+    let httpVersion: String? = nil
+    let clientHttpVersion: String? = nil
+    let serverAddress: String? = nil
+    let connectionReused: Bool? = nil
+    let timings: Timings? = nil
+    let tls: TLSInfo? = nil
+    let respTrailers: [String: [String]]? = nil
+    let reqBody: BodyInfo? = nil
+    let respBody: BodyInfo? = nil
+    let errorPhase: String? = nil
+    let note: String? = nil
+
+    struct Timings: Codable, Hashable {
+        let blocked: Double
+        let dns: Double
+        let connect: Double
+        let ssl: Double
+        let send: Double
+        let wait: Double
+        let receive: Double
+    }
+
+    struct TLSInfo: Codable, Hashable {
+        let sni: String?
+        let clientVersion: String?
+        let clientCipher: String?
+        let clientAlpn: [String]?
+        let certificate: String?
+        let serverVersion: String?
+        let serverCipher: String?
+        let serverAlpn: String?
+        let alert: String?
+    }
+
+    struct BodyInfo: Codable, Hashable {
+        let captured: Int64
+        let truncated: Bool?
+        let stored: Bool
+    }
+
     var displayTitle: String {
         "\(method) \(host)\(path)"
     }
 
     var fullURL: String {
-        "\(scheme)://\(host)\(path)"
+        url ?? "\(scheme)://\(host)\(path)"
     }
 
     var fingerprint: String {

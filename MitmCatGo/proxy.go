@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -21,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -172,6 +172,13 @@ func (c *chainCache) get(host, port string) ([][]byte, error) {
 	return chain, err
 }
 
+// peek returns an already fetched chain without going to the network.
+func (c *chainCache) peek(host, port string) [][]byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entries[normalizeHost(host)+":"+port].chain
+}
+
 func fetchChain(host, port string) ([][]byte, error) {
 	dialer := &net.Dialer{Timeout: 8 * time.Second}
 	serverName := host
@@ -241,22 +248,39 @@ func (l *chanListener) Close() error {
 
 func (l *chanListener) Addr() net.Addr { return l.addr }
 
-type rejectState struct {
-	count     int
-	windowEnd time.Time
-}
-
 type proxy struct {
 	attacker tls.Certificate
 	chains   *chainCache
-	client   *http.Client
-	httpSrv  *http.Server
-	chanL    *chanListener
+	ca       *localCA
+	policy   *tlsPolicy
+	// transport prefers HTTP/2 upstream; upgrades need HTTP/1.1 connections.
+	transport        *http.Transport
+	upgradeTransport *http.Transport
+	httpSrv          *http.Server
+	chanL            *chanListener
 
-	bypassMu   sync.Mutex
-	bypass     map[string]time.Time
-	mitmWorked map[string]bool
-	tlsRejects map[string]rejectState
+	// Tunnels and upgraded connections, which http.Server does not track.
+	rawMu    sync.Mutex
+	rawConns map[net.Conn]struct{}
+}
+
+func (p *proxy) trackRaw(c net.Conn) (release func()) {
+	p.rawMu.Lock()
+	p.rawConns[c] = struct{}{}
+	p.rawMu.Unlock()
+	return func() {
+		p.rawMu.Lock()
+		delete(p.rawConns, c)
+		p.rawMu.Unlock()
+	}
+}
+
+func (p *proxy) closeRaw() {
+	p.rawMu.Lock()
+	defer p.rawMu.Unlock()
+	for c := range p.rawConns {
+		_ = c.Close()
+	}
 }
 
 var (
@@ -282,22 +306,6 @@ func isLoopbackHost(rawHost string) bool {
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
-func isHardTLSRejection(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unknown certificate") ||
-		strings.Contains(msg, "bad certificate") ||
-		strings.Contains(msg, "certificate") ||
-		strings.Contains(msg, "unexpected early data") ||
-		strings.Contains(msg, "handshake failure") ||
-		strings.Contains(msg, "protocol version")
-}
-
 type logWriter struct{}
 
 func (logWriter) Write(p []byte) (int, error) {
@@ -308,95 +316,40 @@ func (logWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-type mitmTrackConn struct {
-	net.Conn
-	proxy       *proxy
-	host        string
-	port        string
-	handshakeAt time.Time
-	seenFirst   bool
+var (
+	dataDirMu sync.Mutex
+	dataDir   string
+)
+
+// setDataDir selects where the local CA is kept.
+func setDataDir(dir string) {
+	dataDirMu.Lock()
+	dataDir = dir
+	dataDirMu.Unlock()
 }
 
-func (c *mitmTrackConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if !c.seenFirst {
-		c.seenFirst = true
-		if n > 0 {
-			c.proxy.markMITMWorked(c.host, c.port)
-		} else if err != nil && errors.Is(err, syscall.ECONNRESET) && time.Since(c.handshakeAt) < 2*time.Second {
-			if c.proxy.recordTLSRejection(c.host, c.port, true) {
-				logf("%s rejected MITM after TLS handshake (connection reset); auto-bypassing host", c.host)
-				captures.add(Capture{
-					Time:        time.Now().UTC().Format(time.RFC3339Nano),
-					Method:      "TLS",
-					Scheme:      "https",
-					Host:        c.host,
-					Path:        "(auto-passthrough)",
-					Status:      0,
-					ReqHeaders:  map[string][]string{},
-					RespHeaders: map[string][]string{},
-					Error:       "Client rejected MITM certificate (non-system TLS or SSL pinning); switched host to passthrough",
-				})
-			}
-		}
+func newTransport(allowHTTP2 bool) *http.Transport {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     allowHTTP2,
+		MaxIdleConns:          24,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		// Relay the client's own Accept-Encoding. Otherwise Go adds gzip and
+		// silently rewrites the response it hands back.
+		DisableCompression: true,
+		TLSClientConfig:    &tls.Config{MinVersion: tls.VersionTLS12},
 	}
-	return n, err
-}
-
-func (p *proxy) hostKey(host, port string) string {
-	return normalizeHost(host) + ":" + port
-}
-
-func (p *proxy) shouldBypass(host, port string) bool {
-	key := p.hostKey(host, port)
-	p.bypassMu.Lock()
-	defer p.bypassMu.Unlock()
-	exp, ok := p.bypass[key]
-	if !ok {
-		return false
+	if !allowHTTP2 {
+		tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	}
-	if time.Now().After(exp) {
-		delete(p.bypass, key)
-		return false
-	}
-	return true
-}
-
-func (p *proxy) markMITMWorked(host, port string) {
-	key := p.hostKey(host, port)
-	p.bypassMu.Lock()
-	p.mitmWorked[key] = true
-	p.bypassMu.Unlock()
-}
-
-func (p *proxy) recordTLSRejection(host, port string, hardReject bool) bool {
-	key := p.hostKey(host, port)
-	now := time.Now()
-	p.bypassMu.Lock()
-	defer p.bypassMu.Unlock()
-
-	if exp, already := p.bypass[key]; already && now.Before(exp) {
-		return false
-	}
-	if !p.mitmWorked[key] {
-		p.bypass[key] = now.Add(10 * time.Minute)
-		return true
-	}
-	if !hardReject {
-		return false
-	}
-	st := p.tlsRejects[key]
-	if now.After(st.windowEnd) {
-		st = rejectState{count: 0, windowEnd: now.Add(15 * time.Second)}
-	}
-	st.count++
-	p.tlsRejects[key] = st
-	if st.count >= 3 {
-		p.bypass[key] = now.Add(10 * time.Minute)
-		delete(p.tlsRejects, key)
-		return true
-	}
-	return false
+	return tr
 }
 
 func newProxy() (*proxy, error) {
@@ -404,29 +357,24 @@ func newProxy() (*proxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	tr := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          24,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+	dataDirMu.Lock()
+	dir := dataDir
+	dataDirMu.Unlock()
+	ca, err := loadOrCreateCA(dir)
+	if err != nil {
+		logf("cannot store the CA in %q: %v; using a temporary one", dir, err)
+		if ca, err = generateCA(); err != nil {
+			return nil, err
+		}
 	}
 	p := &proxy{
-		attacker:   attacker,
-		chains:     newChainCache(),
-		client:     &http.Client{Transport: tr},
-		bypass:     make(map[string]time.Time),
-		mitmWorked: make(map[string]bool),
-		tlsRejects: make(map[string]rejectState),
+		attacker:         attacker,
+		chains:           newChainCache(),
+		ca:               ca,
+		policy:           newTLSPolicy(),
+		transport:        newTransport(true),
+		upgradeTransport: newTransport(false),
+		rawConns:         make(map[net.Conn]struct{}),
 	}
 	p.chanL = newChanListener(nil)
 	p.httpSrv = &http.Server{
@@ -434,6 +382,12 @@ func newProxy() (*proxy, error) {
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		ErrorLog:          log.New(logWriter{}, "", 0),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if mc, ok := c.(*mitmTrackConn); ok {
+				return context.WithValue(ctx, mitmConnKey{}, mc)
+			}
+			return ctx
+		},
 	}
 	return p, nil
 }
@@ -482,9 +436,9 @@ func stopMitm() {
 	_ = inst.ln.Close()
 	_ = inst.proxy.chanL.Close()
 	_ = inst.proxy.httpSrv.Close()
-	if tr, ok := inst.proxy.client.Transport.(*http.Transport); ok {
-		tr.CloseIdleConnections()
-	}
+	inst.proxy.closeRaw()
+	inst.proxy.transport.CloseIdleConnections()
+	inst.proxy.upgradeTransport.CloseIdleConnections()
 	<-inst.done
 }
 
@@ -501,6 +455,7 @@ func (p *proxy) serve(ln net.Listener) {
 				return
 			}
 			logf("accept: %v", err)
+			time.Sleep(50 * time.Millisecond) // e.g. out of descriptors; do not spin
 			continue
 		}
 		go p.handleClient(conn)
@@ -550,7 +505,8 @@ func (p *proxy) handleClient(conn net.Conn) {
 		return
 	}
 	if strings.EqualFold(fields[0], "CONNECT") {
-		// Read and discard the CONNECT headers.
+		// Only the User-Agent matters: it tells client apps apart.
+		userAgent := ""
 		for {
 			line, err := br.ReadString('\n')
 			if err != nil {
@@ -560,6 +516,9 @@ func (p *proxy) handleClient(conn net.Conn) {
 			if strings.TrimSpace(line) == "" {
 				break
 			}
+			if name, value, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(name), "User-Agent") {
+				userAgent = strings.TrimSpace(value)
+			}
 		}
 		host, port, err := splitTarget(fields[1])
 		if err != nil {
@@ -568,7 +527,7 @@ func (p *proxy) handleClient(conn net.Conn) {
 			return
 		}
 		host = normalizeHost(host)
-		p.handleConnect(conn, br, host, port)
+		p.handleConnect(conn, br, host, port, userAgent)
 		return
 	}
 
@@ -598,139 +557,6 @@ func (p *proxy) handleClient(conn net.Conn) {
 	case p.chanL.conns <- wrapped:
 	case <-p.chanL.closed:
 		_ = wrapped.Close()
-	}
-}
-
-func (p *proxy) handleConnect(conn net.Conn, br *bufio.Reader, host, port string) {
-	if port != "443" || p.shouldBypass(host, port) {
-		p.tunnel(conn, br, host, port)
-		return
-	}
-	if _, err := p.chains.get(host, port); err != nil {
-		logf("chain fetch failed for %s:%s: %v (falling back to tunnel)", host, port, err)
-		p.tunnel(conn, br, host, port)
-		return
-	}
-	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-		_ = conn.Close()
-		return
-	}
-	raw := net.Conn(conn)
-	if br.Buffered() > 0 {
-		prefix := make([]byte, br.Buffered())
-		if _, err := io.ReadFull(br, prefix); err != nil {
-			_ = conn.Close()
-			return
-		}
-		raw = &prefixConn{Conn: conn, prefix: prefix}
-	}
-	_ = conn.SetDeadline(time.Time{})
-	p.mitmConn(raw, host, port)
-}
-
-func (p *proxy) tunnel(conn net.Conn, br *bufio.Reader, host, port string) {
-	start := time.Now()
-	upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 10*time.Second)
-	if err != nil {
-		logf("dial %s:%s: %v", host, port, err)
-		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-		_ = conn.Close()
-		return
-	}
-	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-		_ = upstream.Close()
-		_ = conn.Close()
-		return
-	}
-	_ = conn.SetDeadline(time.Time{})
-	clientConn := net.Conn(conn)
-	if br.Buffered() > 0 {
-		prefix := make([]byte, br.Buffered())
-		if _, err := io.ReadFull(br, prefix); err != nil {
-			_ = upstream.Close()
-			_ = conn.Close()
-			return
-		}
-		clientConn = &prefixConn{Conn: conn, prefix: prefix}
-	}
-	captures.add(Capture{
-		Time:        time.Now().UTC().Format(time.RFC3339Nano),
-		Method:      "CONNECT",
-		Scheme:      "tcp",
-		Host:        host,
-		Path:        ":" + port,
-		Status:      200,
-		DurationMS:  time.Since(start).Milliseconds(),
-		ReqHeaders:  map[string][]string{},
-		RespHeaders: map[string][]string{},
-	})
-	go func() {
-		_, _ = io.Copy(upstream, clientConn)
-		_ = upstream.Close()
-		_ = conn.Close()
-	}()
-	_, _ = io.Copy(clientConn, upstream)
-	_ = upstream.Close()
-	_ = conn.Close()
-}
-
-func (p *proxy) mitmConn(raw net.Conn, connectHost, connectPort string) {
-	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			host := normalizeHost(hello.ServerName)
-			if host == "" {
-				host = connectHost
-			}
-			chain, err := p.chains.get(host, connectPort)
-			if err != nil {
-				return nil, err
-			}
-			certs := make([][]byte, 0, 1+len(chain))
-			certs = append(certs, p.attacker.Certificate[0])
-			certs = append(certs, chain...)
-			return &tls.Certificate{Certificate: certs, PrivateKey: p.attacker.PrivateKey}, nil
-		},
-	}
-	tlsConn := tls.Server(raw, cfg)
-	_ = raw.SetDeadline(time.Now().Add(20 * time.Second))
-	if err := tlsConn.Handshake(); err != nil {
-		hard := isHardTLSRejection(err)
-		newlyBypassed := p.recordTLSRejection(connectHost, connectPort, hard)
-		if newlyBypassed {
-			logf("TLS handshake failed (%s): %v; auto-bypassing host", connectHost, err)
-			captures.add(Capture{
-				Time:        time.Now().UTC().Format(time.RFC3339Nano),
-				Method:      "TLS",
-				Scheme:      "https",
-				Host:        connectHost,
-				Path:        "(auto-passthrough)",
-				Status:      0,
-				ReqHeaders:  map[string][]string{},
-				RespHeaders: map[string][]string{},
-				Error:       err.Error() + " (switched host to passthrough)",
-			})
-		} else {
-			logf("TLS handshake failed (%s): %v", connectHost, err)
-		}
-		_ = raw.Close()
-		return
-	}
-	_ = raw.SetDeadline(time.Time{})
-	state := tlsConn.ConnectionState()
-	logf("%s TLS ok: %s / %s / alpn=%q", connectHost,
-		tls.VersionName(state.Version), tls.CipherSuiteName(state.CipherSuite), state.NegotiatedProtocol)
-	select {
-	case p.chanL.conns <- &mitmTrackConn{
-		Conn:        tlsConn,
-		proxy:       p,
-		host:        connectHost,
-		port:        connectPort,
-		handshakeAt: time.Now(),
-	}:
-	case <-p.chanL.closed:
-		_ = tlsConn.Close()
 	}
 }
 
@@ -793,37 +619,24 @@ func bodyAllowedForStatus(status int, method string) bool {
 	}
 }
 
-func copyWithFlush(w http.ResponseWriter, preview io.Writer, src io.Reader) (int64, error) {
-	flusher, canFlush := w.(http.Flusher)
-	buf := make([]byte, 16*1024)
-	var total int64
-	for {
-		nr, rerr := src.Read(buf)
-		if nr > 0 {
-			chunk := buf[:nr]
-			_, _ = preview.Write(chunk)
-			nw, werr := w.Write(chunk)
-			total += int64(nw)
-			if canFlush {
-				flusher.Flush()
-			}
-			if werr != nil {
-				return total, werr
-			}
-			if nw != nr {
-				return total, io.ErrShortWrite
-			}
-		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				return total, nil
-			}
-			return total, rerr
-		}
+// bodyChunkReply prefixes a body chunk with 1, or returns a lone 0 when there is
+// no such body, so that "empty" and "missing" survive every transport.
+func bodyChunkReply(id int64, part string, offset int64) []byte {
+	data, err := captures.bodyChunk(id, part, offset)
+	if err != nil {
+		return []byte{0}
 	}
+	return append([]byte{1}, data...)
 }
 
 func (p *proxy) handleControlRequest(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/__mitmcat__/ca.der" {
+		// Public by nature, and the companion dylib in another app needs it.
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/x-x509-ca-cert")
+		_, _ = w.Write(p.ca.cert.Raw)
+		return
+	}
 	tok := getControlToken()
 	provided := r.Header.Get("X-MitmCat-Token")
 	if len(tok) < 16 || subtle.ConstantTimeCompare([]byte(provided), []byte(tok)) != 1 {
@@ -836,6 +649,15 @@ func (p *proxy) handleControlRequest(w http.ResponseWriter, r *http.Request) {
 		afterID, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_, _ = io.WriteString(w, capturesSinceJSON(afterID))
+	case "/__mitmcat__/body":
+		q := r.URL.Query()
+		id, _ := strconv.ParseInt(q.Get("id"), 10, 64)
+		offset, _ := strconv.ParseInt(q.Get("offset"), 10, 64)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(bodyChunkReply(id, q.Get("part"), offset))
+	case "/__mitmcat__/ca":
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		_, _ = io.WriteString(w, p.ca.certPEM())
 	case "/__mitmcat__/captures/clear":
 		captures.clear()
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -853,139 +675,4 @@ func (p *proxy) handleControlRequest(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
-}
-
-func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Scheme == "" && isLoopbackHost(r.Host) && strings.HasPrefix(r.URL.Path, "/__mitmcat__/") {
-		p.handleControlRequest(w, r)
-		return
-	}
-	start := time.Now()
-	host := normalizeHost(hostOnly(r.Host))
-	if host == "" {
-		host = normalizeHost(hostOnly(r.URL.Host))
-	}
-	scheme := r.URL.Scheme
-	if scheme == "" {
-		// Non-CONNECT HTTP proxy requests always carry an absolute http:// URL;
-		// origin-form requests arrive over MITM TLS connections.
-		scheme = "https"
-	}
-	if host == "" {
-		http.Error(w, "mitmcat: missing host", http.StatusBadGateway)
-		return
-	}
-
-	reqHeaders := cloneHeader(r.Header)
-	reqPreview := &limitedBuffer{limit: maxPreviewBytes}
-
-	const maxBufferedReqBody = 1 << 20 // 1 MiB: safe to buffer for retries, stream larger/chunked bodies.
-	var outBody io.Reader
-	var outContentLength int64
-	if r.Body != nil && r.Body != http.NoBody && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
-		defer r.Body.Close()
-		if r.ContentLength > 0 && r.ContentLength <= maxBufferedReqBody {
-			buf, readErr := io.ReadAll(io.LimitReader(r.Body, maxBufferedReqBody+1))
-			if readErr != nil {
-				logf("read request body %s %s%s: %v", r.Method, host, r.URL.RequestURI(), readErr)
-				http.Error(w, "mitmcat: read request body: "+readErr.Error(), http.StatusBadRequest)
-				return
-			}
-			_, _ = reqPreview.Write(buf)
-			outBody = bytes.NewReader(buf)
-			outContentLength = int64(len(buf))
-		} else {
-			outBody = io.TeeReader(r.Body, reqPreview)
-			if r.ContentLength >= 0 {
-				outContentLength = r.ContentLength
-			} else {
-				outContentLength = -1
-			}
-		}
-	}
-
-	outURL := *r.URL
-	outURL.Scheme = scheme
-	outURL.Host = r.Host
-	if outURL.Host == "" {
-		outURL.Host = host
-	}
-
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), outBody)
-	if err != nil {
-		logf("build request %s %s%s: %v", r.Method, host, r.URL.RequestURI(), err)
-		http.Error(w, "mitmcat: invalid request: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	outReq.URL = &outURL
-	outReq.Host = outURL.Host
-	copyHeader(outReq.Header, r.Header)
-	removeHopHeaders(outReq.Header)
-	// Let net/http manage Content-Length and Expect cleanly to avoid stalls on POST.
-	outReq.Header.Del("Content-Length")
-	outReq.Header.Del("Expect")
-	outReq.ContentLength = outContentLength
-
-	resp, err := p.client.Transport.RoundTrip(outReq)
-	if err != nil {
-		logf("upstream %s %s%s: %v", r.Method, host, r.URL.RequestURI(), err)
-		captures.add(Capture{
-			Time:        time.Now().UTC().Format(time.RFC3339Nano),
-			Method:      r.Method,
-			Scheme:      scheme,
-			Host:        host,
-			Path:        r.URL.RequestURI(),
-			Status:      502,
-			DurationMS:  time.Since(start).Milliseconds(),
-			ReqSize:     reqPreview.total,
-			ReqHeaders:  reqHeaders,
-			RespHeaders: map[string][]string{},
-			ReqPreview:  makePreview(reqPreview.buf, reqPreview.total),
-			Error:       err.Error(),
-		})
-		http.Error(w, "mitmcat: upstream error: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-
-	respHeaders := cloneHeader(resp.Header)
-	copyHeader(w.Header(), resp.Header)
-	removeHopHeaders(w.Header())
-	bodyAllowed := bodyAllowedForStatus(resp.StatusCode, r.Method)
-	if bodyAllowed && resp.ContentLength >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-	} else if !bodyAllowed {
-		w.Header().Del("Content-Length")
-	}
-	w.WriteHeader(resp.StatusCode)
-
-	respPreview := &limitedBuffer{limit: maxPreviewBytes}
-	var respBytes int64
-	var copyErr error
-	if bodyAllowed {
-		respBytes, copyErr = copyWithFlush(w, respPreview, resp.Body)
-	}
-
-	c := Capture{
-		Time:        time.Now().UTC().Format(time.RFC3339Nano),
-		Method:      r.Method,
-		Scheme:      scheme,
-		Host:        host,
-		Path:        r.URL.RequestURI(),
-		Status:      resp.StatusCode,
-		DurationMS:  time.Since(start).Milliseconds(),
-		ReqSize:     reqPreview.total,
-		RespSize:    respBytes,
-		ReqHeaders:  reqHeaders,
-		RespHeaders: respHeaders,
-		ReqPreview:  makePreview(reqPreview.buf, reqPreview.total),
-		RespPreview: makePreview(respPreview.buf, respPreview.total),
-	}
-	if copyErr != nil {
-		c.Error = copyErr.Error()
-		logf("body copy %s %s%s: %v", r.Method, host, r.URL.RequestURI(), copyErr)
-	}
-	captures.add(c)
-	logf("%s %s %s%s -> %d (%dms, req=%dB, resp=%dB)",
-		r.Method, scheme, host, r.URL.RequestURI(), resp.StatusCode, c.DurationMS, reqPreview.total, respBytes)
 }

@@ -3,6 +3,7 @@ import os
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let proxyPort: UInt16 = 11451
+    private static let appGroup = "group.sb.moe.mitmcat"
     private static let ifaceIP = "10.7.1.1"
     private static let peerIP = "10.7.0.1"
     private static let subnetMask = "255.255.255.255"
@@ -44,6 +45,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ?? ""
         token.withCString { cToken in
             mitmcat_set_control_token(cToken)
+        }
+
+        // The CA must survive restarts (shared app group if present, else the
+        // container); bodies are large and disposable, so they go to tmp.
+        let fm = FileManager.default
+        let support = fm.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroup)
+            ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let dataDir = (support ?? fm.temporaryDirectory).appendingPathComponent("MitmCat", isDirectory: true)
+        try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        let spoolDir = fm.temporaryDirectory.appendingPathComponent("mitmcat-spool", isDirectory: true)
+        dataDir.path.withCString { dataC in
+            spoolDir.path.withCString { spoolC in
+                _ = mitmcat_set_dirs(dataC, spoolC)
+            }
         }
 
         let logPath = (NSTemporaryDirectory() as NSString)
@@ -96,7 +111,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler?(takeCString(mitmcat_captures_since_json(afterID)))
             return
         }
+        if command.hasPrefix("__body__:") {
+            completionHandler?(bodyChunk(command))
+            return
+        }
         switch command {
+        case "__ca_pem__":
+            completionHandler?(takeCString(mitmcat_ca_pem()))
         case "__captures__":
             completionHandler?(takeCString(mitmcat_captures_json()))
         case "__clear_captures__":
@@ -110,6 +131,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         default:
             completionHandler?(nil)
         }
+    }
+
+    /// "__body__:<id>:<part>:<offset>" -> raw reply (1 status byte + data).
+    private func bodyChunk(_ command: String) -> Data? {
+        let parts = command.dropFirst("__body__:".count).split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, let id = Int64(parts[0]), let offset = Int64(parts[2]) else {
+            return Data([0])
+        }
+        var outLen: Int64 = 0
+        let ptr = String(parts[1]).withCString { partC in
+            mitmcat_body_chunk(id, partC, offset, &outLen)
+        }
+        guard let ptr else { return Data([0]) }
+        defer { mitmcat_free_string(ptr) }
+        return Data(bytes: ptr, count: Int(outLen))
     }
 
     private func takeCString(_ pointer: UnsafeMutablePointer<CChar>?) -> Data? {

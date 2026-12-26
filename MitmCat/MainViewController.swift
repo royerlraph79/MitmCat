@@ -14,6 +14,7 @@ final class MainViewController: UIViewController {
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private let searchController = UISearchController(searchResultsController: nil)
     private let refreshControl = UIRefreshControl()
+    private var exportBarItem: UIBarButtonItem?
     private lazy var toast = ToastPresenter(hostView: view)
 
     private var cancellables: Set<AnyCancellable> = []
@@ -44,7 +45,16 @@ final class MainViewController: UIViewController {
             action: #selector(openHistory)
         )
         historyItem.accessibilityLabel = "History and Favorites"
-        navigationItem.rightBarButtonItem = historyItem
+
+        let exportItem = UIBarButtonItem(
+            image: UIImage(systemName: "square.and.arrow.up"),
+            style: .plain,
+            target: self,
+            action: #selector(exportSessionHAR)
+        )
+        exportItem.accessibilityLabel = "Export session as HAR"
+        self.exportBarItem = exportItem
+        navigationItem.rightBarButtonItems = [historyItem, exportItem]
 
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
@@ -139,6 +149,15 @@ final class MainViewController: UIViewController {
         default:
             return "Stopped"
         }
+    }
+
+    @objc private func exportSessionHAR() {
+        presentHARExport(
+            captures: store.filteredCaptures,
+            fileName: HARFileName.liveSession,
+            store: store,
+            barButtonItem: exportBarItem
+        )
     }
 
     private func share(_ capture: Capture, sourceView: UIView?) {
@@ -398,11 +417,19 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
             let shareAction = UIAction(title: "Share Capture", image: UIImage(systemName: "square.and.arrow.up")) { _ in
                 self.share(capture, sourceView: cell)
             }
+            let harAction = UIAction(title: "Export as HAR", image: UIImage(systemName: "arrow.down.doc")) { _ in
+                self.presentHARExport(
+                    captures: [capture],
+                    fileName: HARFileName.forCapture(capture),
+                    store: self.store,
+                    sourceView: cell
+                )
+            }
 
             return UIMenu(children: [
                 UIMenu(options: .displayInline, children: [favAction]),
                 UIMenu(options: .displayInline, children: copyActions),
-                shareAction,
+                UIMenu(options: .displayInline, children: [shareAction, harAction]),
             ])
         }
     }

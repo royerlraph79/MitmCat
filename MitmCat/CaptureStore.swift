@@ -297,6 +297,38 @@ final class CaptureStore: ObservableObject {
         HistoryPersistence.saveFavorites(favorites)
     }
 
+    // MARK: - HAR Export
+
+    /// Builds a HAR archive. Full bodies are fetched from the proxy spool while
+    /// the tunnel is connected; otherwise each entry falls back to its preview.
+    func harData(for captures: [Capture]) async -> Data {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let provider: HARExport.BodyProvider?
+        if tunnel.status == .connected {
+            provider = { [tunnel] id, part in await tunnel.fetchBody(id: id, part: part) }
+        } else {
+            provider = nil
+        }
+        let exporter = HARExport(creatorVersion: version, bodyProvider: provider)
+        return await exporter.data(for: captures)
+    }
+
+    /// Writes a HAR archive to a temporary file and returns its URL, ready for a
+    /// share sheet. `name` becomes the file name (sanitised).
+    func writeHAR(_ captures: [Capture], name: String) async -> URL? {
+        let data = await harData(for: captures)
+        guard !data.isEmpty else { return nil }
+        let safe = name.components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<> ")).joined(separator: "-")
+        let base = safe.isEmpty ? "mitmcat" : safe
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(base).har")
+        do {
+            try data.write(to: url, options: [.atomic])
+            return url
+        } catch {
+            return nil
+        }
+    }
+
     // MARK: - Proxy Logs
 
     var combinedLogText: String {

@@ -252,6 +252,26 @@ extension HistoryViewController: UITableViewDataSource, UITableViewDelegate {
         contextMenuConfigurationForRowAt indexPath: IndexPath,
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
+        if selectedSegment == .sessions, indexPath.section == 1, store.sessions.indices.contains(indexPath.row) {
+            let session = store.sessions[indexPath.row]
+            let cell = tableView.cellForRow(at: indexPath)
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                guard let self else { return nil }
+                let export = UIAction(title: "Export as HAR", image: UIImage(systemName: "arrow.down.doc")) { _ in
+                    self.presentHARExport(
+                        captures: session.captures,
+                        fileName: HARFileName.forSession(session),
+                        store: self.store,
+                        sourceView: cell
+                    )
+                }
+                let delete = UIAction(title: "Delete Session", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                    Task { await self.store.deleteSession(session) }
+                }
+                return UIMenu(children: [export, delete])
+            }
+        }
+
         guard indexPath.section == 1,
               selectedSegment == .favorites,
               store.favorites.indices.contains(indexPath.row)
@@ -269,10 +289,19 @@ extension HistoryViewController: UITableViewDataSource, UITableViewDelegate {
             let copyCURL = UIAction(title: "Copy as cURL") { _ in
                 self.toast.copy(item.capture.cURLCommand, label: "Copied cURL")
             }
+            let exportFav = UIAction(title: "Export as HAR", image: UIImage(systemName: "arrow.down.doc")) { _ in
+                self.presentHARExport(
+                    captures: [item.capture],
+                    fileName: HARFileName.forCapture(item.capture),
+                    store: self.store,
+                    sourceView: tableView.cellForRow(at: indexPath)
+                )
+            }
             return UIMenu(children: [
                 UIMenu(options: .displayInline, children: [remove]),
                 copyURL,
                 copyCURL,
+                UIMenu(options: .displayInline, children: [exportFav]),
             ])
         }
     }
@@ -291,6 +320,7 @@ final class SessionDetailViewController: UIViewController {
 
     private var searchText = ""
     private var selectedFilter: CaptureFilter = .all
+    private var exportBarItem: UIBarButtonItem?
     private var cancellables: Set<AnyCancellable> = []
 
     private var session: CaptureSession? {
@@ -328,7 +358,16 @@ final class SessionDetailViewController: UIViewController {
         )
         deleteItem.tintColor = .systemRed
         deleteItem.accessibilityLabel = "Delete session"
-        navigationItem.rightBarButtonItem = deleteItem
+
+        let exportItem = UIBarButtonItem(
+            image: UIImage(systemName: "square.and.arrow.up"),
+            style: .plain,
+            target: self,
+            action: #selector(exportSessionHAR)
+        )
+        exportItem.accessibilityLabel = "Export session as HAR"
+        self.exportBarItem = exportItem
+        navigationItem.rightBarButtonItems = [deleteItem, exportItem]
 
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
@@ -359,6 +398,16 @@ final class SessionDetailViewController: UIViewController {
                 self?.tableView.reloadData()
             }
             .store(in: &cancellables)
+    }
+
+    @objc private func exportSessionHAR() {
+        guard let session else { return }
+        presentHARExport(
+            captures: session.captures,
+            fileName: HARFileName.forSession(session),
+            store: store,
+            barButtonItem: exportBarItem
+        )
     }
 
     @objc private func confirmDeleteSession(_ sender: UIBarButtonItem) {

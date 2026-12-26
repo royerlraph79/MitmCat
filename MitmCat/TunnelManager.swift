@@ -271,6 +271,11 @@ final class TunnelManager: ObservableObject {
             let afterID = String(message.dropFirst("__captures_since__:".count))
             method = "GET"
             pathAndQuery = "/__mitmcat__/captures?after=\(afterID)"
+        } else if message.hasPrefix("__body__:") {
+            let parts = message.dropFirst("__body__:".count).split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3 else { return nil }
+            method = "GET"
+            pathAndQuery = "/__mitmcat__/body?id=\(parts[0])&part=\(parts[1])&offset=\(parts[2])"
         } else {
             switch message {
             case "__captures__":
@@ -285,6 +290,9 @@ final class TunnelManager: ObservableObject {
             case "__clear_log__":
                 method = "POST"
                 pathAndQuery = "/__mitmcat__/log/clear"
+            case "__ca_pem__":
+                method = "GET"
+                pathAndQuery = "/__mitmcat__/ca"
             default:
                 return nil
             }
@@ -306,6 +314,33 @@ final class TunnelManager: ObservableObject {
         } catch {
             return nil
         }
+    }
+
+    /// Reassembles a spooled body. Each reply is a 1-byte status (1 = found)
+    /// followed by up to 256 KiB; an empty chunk ends the stream.
+    func fetchBody(id: Int64, part: String, maxBytes: Int = 64 << 20) async -> Data? {
+        var out = Data()
+        while out.count < maxBytes {
+            guard let reply = await sendMessage("__body__:\(id):\(part):\(out.count)"),
+                  let status = reply.first else {
+                return out.isEmpty ? nil : out
+            }
+            if status != 1 {
+                return out.isEmpty ? nil : out
+            }
+            let chunk = reply.dropFirst()
+            if chunk.isEmpty {
+                return out
+            }
+            out.append(contentsOf: chunk)
+        }
+        return out
+    }
+
+    func fetchCACertificatePEM() async -> String? {
+        guard let data = await sendMessage("__ca_pem__"), !data.isEmpty else { return nil }
+        let pem = String(decoding: data, as: UTF8.self)
+        return pem.contains("BEGIN CERTIFICATE") ? pem : nil
     }
 
     private static func generateControlToken() -> String {
