@@ -47,6 +47,7 @@ final class CaptureStore: ObservableObject {
     @Published private(set) var isLoadingLog: Bool = false
 
     private var refreshTimer: Timer?
+    private var lastSessionSave = Date.distantPast
     private var cancellables: Set<AnyCancellable> = []
     private var shouldStartFreshSession: Bool = false
     private var isRefreshingCaptures: Bool = false
@@ -155,21 +156,49 @@ final class CaptureStore: ObservableObject {
         isRefreshingCaptures = true
         defer { isRefreshingCaptures = false }
 
-        let lastID = captures.first?.id ?? 0
-        guard let data = await tunnel.sendMessage("__captures_since__:\(lastID)") else { return }
-        guard let decoded = try? JSONDecoder().decode([Capture].self, from: data), !decoded.isEmpty else {
-            return
+        // The proxy answers in pages of the oldest unseen captures, newest first.
+        // Drain them all: a backlog builds up while iOS keeps this app suspended.
+        var incoming: [Capture] = []
+        var lastID = captures.first?.id ?? 0
+        for _ in 0..<Self.maxPagesPerRefresh {
+            guard let data = await tunnel.sendMessage("__captures_since__:\(lastID)"),
+                  let page = try? JSONDecoder().decode([Capture].self, from: data) else { break }
+            let fresh = page.filter { $0.id > lastID }
+            guard let newest = fresh.first else { break }
+            incoming = fresh + incoming
+            lastID = newest.id
         }
-        let existingIDs = Set(captures.map(\.id))
-        let fresh = decoded.filter { !existingIDs.contains($0.id) }
-        guard !fresh.isEmpty else { return }
 
-        var merged = fresh + captures
-        if merged.count > 500 {
-            merged.removeSubrange(500...)
-        }
+        // Merge only now: the list may have been cleared during the awaits above.
+        let existingIDs = Set(captures.map(\.id))
+        incoming.removeAll { existingIDs.contains($0.id) }
+        guard !incoming.isEmpty else { return }
+
+        let merged = Self.trimmed(incoming + captures, to: Self.maxCaptures)
         captures = merged
         syncCapturesToActiveSession(merged)
+    }
+
+    /// Matches the proxy's own limit (maxStoredCaptures in capture.go).
+    private static let maxCaptures = 4000
+    private static let maxPagesPerRefresh = 100
+
+    /// Drops the oldest entries beyond `limit`, giving up bare connection events
+    /// (tunnels, failed handshakes) before any request that has content.
+    /// The newest entry always stays, since its ID is where the next fetch resumes.
+    static func trimmed(_ captures: [Capture], to limit: Int) -> [Capture] {
+        var excess = captures.count - limit
+        guard excess > 0 else { return captures }
+        var kept: [Capture] = []
+        kept.reserveCapacity(captures.count)
+        for capture in captures.reversed() {
+            if excess > 0, capture.isConnectionEvent, capture.id != captures.first?.id {
+                excess -= 1
+            } else {
+                kept.append(capture)
+            }
+        }
+        return Array(kept.reversed().prefix(limit))
     }
 
     private func beginSession(startedAt: Date, initialCaptures: [Capture]) {
@@ -189,7 +218,12 @@ final class CaptureStore: ObservableObject {
         if let activeID = activeSessionID,
            let idx = sessions.firstIndex(where: { $0.id == activeID }) {
             sessions[idx].captures = decoded
-            HistoryPersistence.saveSessions(sessions)
+            // Every save rewrites the whole history file, so space them out;
+            // finalizeActiveSession() always writes the final state.
+            if Date().timeIntervalSince(lastSessionSave) >= 5 {
+                lastSessionSave = Date()
+                HistoryPersistence.saveSessions(sessions)
+            }
         } else if !decoded.isEmpty {
             let inferredStart = decoded.last?.parsedDate ?? Date()
             beginSession(startedAt: inferredStart, initialCaptures: decoded)

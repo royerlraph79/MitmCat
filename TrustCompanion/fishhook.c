@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <mach/vm_region.h>
@@ -62,6 +63,14 @@ struct rebindings_entry {
 
 static struct rebindings_entry *_rebindings_head;
 
+// Optional image filter (MitmCat addition). When non-NULL, only images for
+// which _image_filter(path) returns non-zero are processed. See fishhook.h.
+static fishhook_image_filter_t _image_filter;
+
+void fishhook_set_image_filter(fishhook_image_filter_t filter) {
+  _image_filter = filter;
+}
+
 static int prepend_rebindings(struct rebindings_entry **rebindings_head,
                               struct rebinding rebindings[],
                               size_t nel) {
@@ -81,7 +90,6 @@ static int prepend_rebindings(struct rebindings_entry **rebindings_head,
   return 0;
 }
 
-#if 0
 static int get_protection(void *addr, vm_prot_t *prot, vm_prot_t *max_prot) {
   mach_port_t task = mach_task_self();
   vm_size_t size = 0;
@@ -109,7 +117,6 @@ static int get_protection(void *addr, vm_prot_t *prot, vm_prot_t *max_prot) {
 
   return -1;
 }
-#endif
 
 static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
                                            section_t *section,
@@ -133,27 +140,43 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
     while (cur) {
       for (uint j = 0; j < cur->rebindings_nel; j++) {
         if (symbol_name_longer_than_1 && strcmp(&symbol_name[1], cur->rebindings[j].name) == 0) {
-          kern_return_t err;
+          void **slot = &indirect_symbol_bindings[i];
 
-          if (cur->rebindings[j].replaced != NULL && indirect_symbol_bindings[i] != cur->rebindings[j].replacement)
-            *(cur->rebindings[j].replaced) = indirect_symbol_bindings[i];
+          if (cur->rebindings[j].replaced != NULL && *slot != cur->rebindings[j].replacement)
+            *(cur->rebindings[j].replaced) = *slot;
 
           /**
-           * 1. Moved the vm protection modifying codes to here to reduce the
-           *    changing scope.
-           * 2. Adding VM_PROT_WRITE mode unconditionally because vm_region
-           *    API on some iOS/Mac reports mismatch vm protection attributes.
-           * -- Lianfu Hao Jun 16th, 2021
-           **/
-          err = vm_protect (mach_task_self (), (uintptr_t)indirect_symbol_bindings, section->size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-          if (err == KERN_SUCCESS) {
-            /**
-             * Once we failed to change the vm protection, we
-             * MUST NOT continue the following write actions!
-             * iOS 15 has corrected the const segments prot.
-             * -- Lionfore Hao Jun 11th, 2021
-             **/
-            indirect_symbol_bindings[i] = cur->rebindings[j].replacement;
+           * Protection-preserving GOT write (MitmCat).
+           *
+           * Upstream makes the whole section writable with vm_protect and
+           * VM_PROT_COPY. Plain mprotect on the slot's own page is enough here
+           * and leaves the rest of the section alone.
+           *
+           * We also restore the page's ORIGINAL protection, not a hard-coded
+           * read-only. mprotect rounds the length up to a whole page, and on
+           * iOS (16 KB pages) one page can span an entire small __DATA segment
+           * (__got + __la_symbol_ptr + __data + __bss). Forcing such a page to
+           * read-only afterwards faults the image's own later writes to its
+           * __data/__bss (observed: libvcn's atomic stlxr to a __bss guard ->
+           * KERN_PROTECTION_FAILURE). We therefore re-tighten ONLY pages that
+           * were genuinely read-only to begin with (e.g. __DATA_CONST); a
+           * normally-writable page is left writable. If mprotect fails we skip
+           * the slot rather than corrupt the image.
+           */
+          long ps = sysconf(_SC_PAGESIZE);
+          if (ps <= 0) ps = (long)vm_page_size;
+          uintptr_t addr = (uintptr_t)slot;
+          uintptr_t page = addr & ~((uintptr_t)ps - 1);
+          size_t span = (size_t)((addr + sizeof(void *)) - page);
+
+          vm_prot_t orig = 0;
+          int have_orig = (get_protection(slot, &orig, NULL) == 0);
+          if (mprotect((void *)page, span, PROT_READ | PROT_WRITE) == 0) {
+            *slot = cur->rebindings[j].replacement;
+            if (have_orig && !(orig & VM_PROT_WRITE)) {
+              mprotect((void *)page, span,
+                       (int)(orig & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)));
+            }
           }
           goto symbol_loop;
         }
@@ -169,6 +192,12 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
                                      intptr_t slide) {
   Dl_info info;
   if (dladdr(header, &info) == 0) {
+    return;
+  }
+
+  // MitmCat: honour the optional image filter so we hook only chosen images
+  // (e.g. the app's own networking frameworks) and never touch fragile ones.
+  if (_image_filter && !_image_filter(info.dli_fname)) {
     return;
   }
 

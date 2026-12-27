@@ -18,21 +18,22 @@ struct Capture: Codable, Identifiable, Hashable {
     let error: String?
 
     // Added by the TikTok-inspection work. All optional so sessions saved by
-    // earlier builds still decode.
-    let startedAt: String? = nil
-    let url: String? = nil
-    let statusText: String? = nil
-    let httpVersion: String? = nil
-    let clientHttpVersion: String? = nil
-    let serverAddress: String? = nil
-    let connectionReused: Bool? = nil
-    let timings: Timings? = nil
-    let tls: TLSInfo? = nil
-    let respTrailers: [String: [String]]? = nil
-    let reqBody: BodyInfo? = nil
-    let respBody: BodyInfo? = nil
-    let errorPhase: String? = nil
-    let note: String? = nil
+    // earlier builds still decode. These must stay `var`: the synthesized
+    // decoder silently skips a `let` that has a default value.
+    var startedAt: String?
+    var url: String?
+    var statusText: String?
+    var httpVersion: String?
+    var clientHttpVersion: String?
+    var serverAddress: String?
+    var connectionReused: Bool?
+    var timings: Timings?
+    var tls: TLSInfo?
+    var respTrailers: [String: [String]]?
+    var reqBody: BodyInfo?
+    var respBody: BodyInfo?
+    var errorPhase: String?
+    var note: String?
 
     struct Timings: Codable, Hashable {
         let blocked: Double
@@ -76,6 +77,11 @@ struct Capture: Codable, Identifiable, Hashable {
 
     var isHTTPS: Bool {
         scheme.lowercased() == "https"
+    }
+
+    /// A tunnel or failed handshake: nothing was decrypted, so there is no content.
+    var isConnectionEvent: Bool {
+        method == "CONNECT" || method == "TLS"
     }
 
     var hasError: Bool {
@@ -329,6 +335,162 @@ struct Capture: Codable, Identifiable, Hashable {
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         return formatter
     }()
+}
+
+/// Resolves account countries from a capture (see docs/country-signals.md).
+/// The device owner's country rides on its own requests; another user's country
+/// lives in a user struct inside a decoded response body, so it only resolves
+/// once responses are readable (the gzip-forcing build).
+enum CountryResolver {
+    struct Profile: Hashable {
+        let uid: String
+        let uniqueID: String
+        let nickname: String
+        let code: String // ISO 3166-1 alpha-2, from account_region (else region)
+    }
+
+    /// A location a post's author tagged — where the post was tagged, not
+    /// necessarily where the author lives. The only finer-than-country signal
+    /// TikTok exposes for another user, and only when they opted in per post.
+    struct POI: Hashable {
+        let name: String
+        let city: String
+        let province: String
+        let country: String
+        let lat: String
+        let lng: String
+        let authorUID: String
+        let authorUniqueID: String
+    }
+
+    /// Localised country name for an ISO alpha-2 code, else the code upper-cased.
+    static func countryName(_ code: String) -> String {
+        let c = code.trimmingCharacters(in: .whitespaces)
+        guard !c.isEmpty else { return "" }
+        return Locale.current.localizedString(forRegionCode: c.uppercased()) ?? c.uppercased()
+    }
+
+    /// The owner's country code (lower-cased) from request params or the
+    /// store-region header. Identical across one device's captures.
+    static func ownerCode(for c: Capture) -> String? {
+        let items = URLComponents(string: c.fullURL)?.queryItems ?? []
+        for name in ["account_region", "sys_region", "current_region", "residence"] {
+            if let v = items.first(where: { $0.name == name })?.value, !v.isEmpty {
+                return v.lowercased()
+            }
+        }
+        for (k, vv) in c.reqHeaders where k.lowercased() == "x-tt-store-region" {
+            if let v = vv.first, !v.isEmpty { return v.lowercased() }
+        }
+        return nil
+    }
+
+    /// Other users found in the decoded response preview, each with a country.
+    static func profiles(for c: Capture) -> [Profile] {
+        guard let root = parse(c.respPreview) else { return [] }
+        var found: [String: Profile] = [:]
+        walk(root, into: &found)
+        return found.values.sorted { $0.uid < $1.uid }
+    }
+
+    /// Tagged locations found in the decoded response preview, attributed to
+    /// the post author. Empty unless feeds are readable (the gzip build) and a
+    /// creator tagged a location, and limited by the 16 KiB preview on big feeds.
+    static func pois(for c: Capture) -> [POI] {
+        guard let root = parse(c.respPreview) else { return [] }
+        var found: [POI] = []
+        var seen = Set<String>()
+        walkPOIs(root, authorUID: "", authorUniqueID: "", into: &found, seen: &seen)
+        return found
+    }
+
+    /// Decode a response preview into a JSON object, or nil if it is binary,
+    /// empty, or not parseable (e.g. truncated past the preview limit).
+    private static func parse(_ preview: String) -> Any? {
+        guard !preview.isEmpty, !Capture.isBinaryPreview(preview) else { return nil }
+        var text = preview
+        if text.hasSuffix("...[truncated]") { text.removeLast("...[truncated]".count) }
+        guard let data = text.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    private static func walk(_ node: Any, into found: inout [String: Profile]) {
+        if let dict = node as? [String: Any] {
+            if let uid = numericString(dict["uid"] ?? dict["uid_str"]),
+               dict["unique_id"] != nil || dict["sec_uid"] != nil || dict["account_region"] != nil {
+                let code = string(dict["account_region"]) ?? string(dict["region"]) ?? ""
+                let existing = found[uid]
+                if existing == nil || (existing!.code.isEmpty && !code.isEmpty) {
+                    found[uid] = Profile(
+                        uid: uid,
+                        uniqueID: string(dict["unique_id"]) ?? "",
+                        nickname: string(dict["nickname"]) ?? "",
+                        code: code)
+                }
+            }
+            for value in dict.values { walk(value, into: &found) }
+        } else if let array = node as? [Any] {
+            for value in array { walk(value, into: &found) }
+        }
+    }
+
+    // Carries the nearest enclosing post author down so a tagged place is
+    // attributed to whoever posted it. Mirrors Scripts/resolve_countries.py.
+    private static func walkPOIs(_ node: Any, authorUID: String, authorUniqueID: String,
+                                 into found: inout [POI], seen: inout Set<String>) {
+        if let dict = node as? [String: Any] {
+            var auid = authorUID, aunique = authorUniqueID
+            if dict["aweme_id"] != nil, let au = dict["author"] as? [String: Any] {
+                auid = string(au["uid"]) ?? ""
+                aunique = string(au["unique_id"]) ?? ""
+            }
+            let addr = dict["address_info"] as? [String: Any]
+            let hasAddr = addr.map { a in ["city", "province", "country", "address"].contains { a[$0] != nil } } ?? false
+            if dict["poi_name"] != nil || dict["poi_id"] != nil || hasAddr,
+               let p = makePOI(dict, addr: addr, authorUID: auid, authorUniqueID: aunique) {
+                let key = "\(auid)|\(p.name)|\(p.city)"
+                if seen.insert(key).inserted { found.append(p) }
+            }
+            for value in dict.values {
+                walkPOIs(value, authorUID: auid, authorUniqueID: aunique, into: &found, seen: &seen)
+            }
+        } else if let array = node as? [Any] {
+            for value in array {
+                walkPOIs(value, authorUID: authorUID, authorUniqueID: authorUniqueID, into: &found, seen: &seen)
+            }
+        }
+    }
+
+    private static func makePOI(_ node: [String: Any], addr: [String: Any]?,
+                                authorUID: String, authorUniqueID: String) -> POI? {
+        func pick(_ keys: String...) -> String {
+            for k in keys {
+                if let v = string(node[k]) { return v }
+                if let a = addr, let v = string(a[k]) { return v }
+            }
+            return ""
+        }
+        let name = pick("poi_name", "name", "keyword")
+        let city = pick("city", "city_name")
+        let address = pick("address", "simple_addr", "formatted_address")
+        guard !name.isEmpty || !city.isEmpty || !address.isEmpty else { return nil }
+        return POI(name: name, city: city,
+                   province: pick("province", "region_name", "state", "district"),
+                   country: pick("country", "nation"),
+                   lat: pick("lat", "latitude"), lng: pick("lng", "lon", "longitude"),
+                   authorUID: authorUID, authorUniqueID: authorUniqueID)
+    }
+
+    private static func string(_ v: Any?) -> String? {
+        if let s = v as? String { return s.isEmpty ? nil : s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private static func numericString(_ v: Any?) -> String? {
+        guard let s = string(v), s.allSatisfy(\.isNumber) else { return nil }
+        return s
+    }
 }
 
 #if DEBUG

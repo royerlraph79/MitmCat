@@ -340,6 +340,18 @@ final class CaptureDetailViewController: UIViewController {
         if let ct = capture.responseContentType {
             rows.append(("Content-Type", ct))
         }
+        if let owner = CountryResolver.ownerCode(for: capture), !owner.isEmpty {
+            rows.append(("Your Region", "\(owner.uppercased()) — \(CountryResolver.countryName(owner))"))
+        }
+        for p in CountryResolver.profiles(for: capture) where !p.code.isEmpty {
+            let who = p.uniqueID.isEmpty ? p.uid : "@\(p.uniqueID)"
+            rows.append(("Profile Country", "\(who): \(p.code.uppercased()) — \(CountryResolver.countryName(p.code))"))
+        }
+        for poi in CountryResolver.pois(for: capture) {
+            let who = !poi.authorUniqueID.isEmpty ? "@\(poi.authorUniqueID)" : (poi.authorUID.isEmpty ? "post" : poi.authorUID)
+            let place = [poi.name, poi.city, poi.province, poi.country].filter { !$0.isEmpty }.joined(separator: " / ")
+            rows.append(("Tagged Location", "\(who): \(place)"))
+        }
 
         let generalStack = UIStackView()
         generalStack.axis = .vertical

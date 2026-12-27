@@ -68,6 +68,24 @@ int rebind_symbols_image(void *header,
                          struct rebinding rebindings[],
                          size_t rebindings_nel);
 
+/*
+ * Optional image filter (MitmCat addition).
+ *
+ * When a filter is set, rebind_symbols (and the future-image callback it
+ * installs) only processes an image when filter(image_path) returns non-zero.
+ * image_path is the image's dyld path; it may be NULL, which the filter should
+ * treat as "skip". Set this BEFORE the first rebind_symbols call. Passing NULL
+ * clears the filter and restores the default (process every image).
+ *
+ * This lets a caller hook only chosen images — e.g. an app's own networking
+ * frameworks — and leave fragile libraries (the bundled crypto libraries, a
+ * media library that crashed under hooking) exactly as an un-injected build.
+ */
+typedef int (*fishhook_image_filter_t)(const char *image_path);
+
+FISHHOOK_VISIBILITY
+void fishhook_set_image_filter(fishhook_image_filter_t filter);
+
 #ifdef __cplusplus
 }
 #endif //__cplusplus
