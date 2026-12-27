@@ -133,8 +133,11 @@ func TestCronetGetsCASignedLeafAndFullCapture(t *testing.T) {
 		}
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if !bytes.Equal(body, zipped.Bytes()) {
-			t.Fatal("compressed body was altered in transit")
+		if string(body) != big {
+			t.Fatalf("response body was not gunzipped in transit: %d bytes", len(body))
+		}
+		if resp.Header.Get("Content-Encoding") != "" {
+			t.Fatal("Content-Encoding must be stripped once the body is decoded")
 		}
 		if resp.Header.Get("Alt-Svc") != "" {
 			t.Fatal("Alt-Svc must not reach the client")
@@ -152,11 +155,17 @@ func TestCronetGetsCASignedLeafAndFullCapture(t *testing.T) {
 	if c.RespHeaders["Alt-Svc"] == nil {
 		t.Fatal("the capture must keep the original headers")
 	}
+	if c.RespHeaders["Content-Encoding"] != nil {
+		t.Fatal("a decoded capture must drop the stale Content-Encoding")
+	}
+	if got := c.RespHeaders["X-Mitmcat-Decoded-From"]; len(got) != 1 || got[0] != "gzip" {
+		t.Fatalf("decoded-from annotation = %v", got)
+	}
 	if got := readBody(t, c.ID, "req"); got != "request-body" {
 		t.Fatalf("request body %q", got)
 	}
-	if got := readBody(t, c.ID, "resp"); got != zipped.String() {
-		t.Fatalf("response body: %d bytes, want %d", len(got), zipped.Len())
+	if got := readBody(t, c.ID, "resp"); got != big {
+		t.Fatalf("response body: %d bytes, want %d", len(got), len(big))
 	}
 	if first.Timings.Connect < 0 || first.Timings.SSL < 0 || first.ConnectionReused {
 		t.Fatalf("first request timings: %+v", first.Timings)

@@ -17,6 +17,7 @@
 // mechanism behind tools like SSL Kill Switch and objection's pinning bypass.
 
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,7 +45,14 @@ enum ssl_verify_result_t {
 
 typedef enum ssl_verify_result_t (*verify_cb)(SSL *ssl, uint8_t *out_alert);
 
-// Resolved lazily from the app's already-loaded BoringSSL/crypto frameworks.
+// Resolved from the app's own boringssl.framework, never by a global lookup.
+//
+// Two BoringSSLs live in the process: the app's, and Apple's libboringssl (under
+// Network/CFNetwork). They export the same names but lay out SSL_CTX
+// differently, and dlsym(RTLD_DEFAULT) returns whichever loaded first. In TikTok
+// that is Apple's. Its SSL_CTX_set_custom_verify, given TikTok's SSL_CTX, stores
+// the mode over half of ctx->param (the 0x100000001 crash in SSL_new) and leaves
+// the real callback slot empty, so every certificate is refused.
 static void (*p_SSL_CTX_set_custom_verify)(SSL_CTX *, int, verify_cb);
 static void (*p_SSL_set_custom_verify)(SSL *, int, verify_cb);
 static SSL_CTX *(*p_SSL_get_SSL_CTX)(const SSL *);
@@ -55,10 +63,30 @@ static const uint8_t *(*p_CRYPTO_BUFFER_data)(const CRYPTO_BUFFER *);
 static size_t (*p_CRYPTO_BUFFER_len)(const CRYPTO_BUFFER *);
 static void (*p_ERR_clear_error)(void);
 
-#define BIND(sym) (p_##sym = dlsym(RTLD_DEFAULT, #sym))
+static void *open_app_boringssl(void) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *path = _dyld_get_image_name(i);
+        if (path && strstr(path, ".app/") && strstr(path, "/boringssl.framework/boringssl")) {
+            return dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+        }
+    }
+    return NULL;
+}
+
+// app_symbol looks name up in the app's BoringSSL and the libraries it links,
+// and refuses a match that lives outside the app bundle.
+static void *app_symbol(void *lib, const char *name) {
+    void *sym = dlsym(lib, name);
+    Dl_info info;
+    if (!sym || !dladdr(sym, &info) || !info.dli_fname) return NULL;
+    return strstr(info.dli_fname, ".app/") ? sym : NULL;
+}
+
+#define BIND(sym) (p_##sym = app_symbol(lib, #sym))
 
 static int resolve_boringssl(void) {
-    return BIND(SSL_CTX_set_custom_verify) && BIND(SSL_set_custom_verify) &&
+    void *lib = open_app_boringssl();
+    return lib && BIND(SSL_CTX_set_custom_verify) && BIND(SSL_set_custom_verify) &&
            BIND(SSL_get_SSL_CTX) && BIND(SSL_get0_peer_certificates) &&
            BIND(sk_num) && BIND(sk_value) && BIND(CRYPTO_BUFFER_data) &&
            BIND(CRYPTO_BUFFER_len) && BIND(ERR_clear_error);
@@ -192,13 +220,17 @@ struct entry {
 static struct entry g_ssl[256], g_ctx[256];
 static size_t g_ssl_n, g_ctx_n;
 
-static void registry_set(struct entry *tbl, size_t *n, size_t cap, const void *key, verify_cb cb) {
+// registry_set returns 0 when the table is full; the caller must then install the
+// app's callback unwrapped, because the wrapper could not find it again.
+static int registry_set(struct entry *tbl, size_t *n, size_t cap, const void *key, verify_cb cb) {
     pthread_mutex_lock(&g_lock);
     for (size_t i = 0; i < *n; i++) {
-        if (tbl[i].key == key) { tbl[i].cb = cb; pthread_mutex_unlock(&g_lock); return; }
+        if (tbl[i].key == key) { tbl[i].cb = cb; pthread_mutex_unlock(&g_lock); return 1; }
     }
-    if (*n < cap) { tbl[*n].key = key; tbl[*n].cb = cb; (*n)++; }
+    int stored = *n < cap;
+    if (stored) { tbl[*n].key = key; tbl[*n].cb = cb; (*n)++; }
     pthread_mutex_unlock(&g_lock);
+    return stored;
 }
 
 static verify_cb registry_get(struct entry *tbl, size_t n, const void *key) {
@@ -217,12 +249,14 @@ static enum ssl_verify_result_t wrapper(SSL *ssl, uint8_t *out_alert) {
         original = registry_get(g_ctx, g_ctx_n, p_SSL_get_SSL_CTX(ssl));
     }
 
-    enum ssl_verify_result_t result = ssl_verify_ok;
+    // Without the app's callback there is no verdict to fall back on, so only
+    // MitmCat's own CA can be accepted below.
+    enum ssl_verify_result_t result = ssl_verify_invalid;
     if (original) {
         // Call the app's callback first: Cronet parses and stores the peer
         // certificate here, and other code may depend on the same side effects.
         result = original(ssl, out_alert);
-        if (result == ssl_verify_retry) return result;
+        if (result != ssl_verify_invalid) return result; // accepted, or still checking
     }
 
     ensure_ca();
@@ -237,26 +271,68 @@ static enum ssl_verify_result_t wrapper(SSL *ssl, uint8_t *out_alert) {
 // ---- Rebound setters ---------------------------------------------------------
 
 static void my_SSL_CTX_set_custom_verify(SSL_CTX *ctx, int mode, verify_cb cb) {
-    registry_set(g_ctx, &g_ctx_n, 256, ctx, cb);
-    p_SSL_CTX_set_custom_verify(ctx, mode, wrapper);
+    int wrap = cb && registry_set(g_ctx, &g_ctx_n, 256, ctx, cb);
+    p_SSL_CTX_set_custom_verify(ctx, mode, wrap ? wrapper : cb);
 }
 
 static void my_SSL_set_custom_verify(SSL *ssl, int mode, verify_cb cb) {
-    registry_set(g_ssl, &g_ssl_n, 256, ssl, cb);
-    p_SSL_set_custom_verify(ssl, mode, wrapper);
+    int wrap = cb && registry_set(g_ssl, &g_ssl_n, 256, ssl, cb);
+    p_SSL_set_custom_verify(ssl, mode, wrap ? wrapper : cb);
+}
+
+// ---- Which images to rebind --------------------------------------------------
+//
+// We rebind the two setters only in the app's own networking images (the
+// Cronet/API layer, e.g. MusicallyCore). We deliberately skip:
+//   * the bundled crypto libraries (boringssl, crypto) — they DEFINE these
+//     symbols; rebinding is pointless there and risks their static tables;
+//   * libvcn — TikTok's video-CDN library. The traffic of interest is the Cronet
+//     API, so video is passed through rather than inspected. (Its earlier
+//     crashes came from the wrong-library lookup described above and from a
+//     page-protection bug in fishhook.c, not from hooking it as such);
+//   * this dylib itself; and
+//   * everything outside the .app bundle (dyld shared cache / system libs never
+//     use the app's bundled BoringSSL).
+static int mitmcat_image_filter(const char *path) {
+    if (!path) return 0;
+    if (!strstr(path, ".app/")) return 0; // app-bundle images only
+    static const char *skip[] = {
+        "/boringssl", "/crypto.framework/", "/libvcn", "mitmcat-trust", NULL,
+    };
+    for (int i = 0; skip[i]; i++) {
+        if (strstr(path, skip[i])) return 0;
+    }
+    return 1;
 }
 
 __attribute__((constructor)) static void mitmcat_trust_init(void) {
-    if (!resolve_boringssl()) {
-        // The app's BoringSSL may load after us; try once more shortly.
-        struct timespec ts = {.tv_sec = 1};
-        nanosleep(&ts, NULL);
-        if (!resolve_boringssl()) return;
-    }
-    ensure_ca();
+#ifdef MITMCAT_NOOP
+    // Isolation build: load as a normal dylib and run this constructor, but do
+    // nothing to BoringSSL — no symbol rebinding, no CA fetch. Used to tell
+    // whether a launch crash comes from the act of injecting + re-signing
+    // (crash persists) or from this dylib's runtime behaviour (crash goes
+    // away). See README "Diagnosing a crash". The volatile write keeps the
+    // constructor from being optimised away, so load behaviour matches.
+    static volatile int loaded;
+    loaded = 1;
+    (void)loaded;
+    return;
+#else
+    // Launch-time dependencies are all loaded before any constructor runs. If the
+    // app has no BoringSSL of its own, leave it untouched.
+    if (!resolve_boringssl()) return;
+    // Do NOT fetch the CA here: this runs during dyld image initialisation, and
+    // a synchronous CFNetwork request at that point (before the proxy may be up)
+    // can stall or deadlock launch. The verify wrapper calls ensure_ca() lazily
+    // on the first handshake, on a network thread, which is the safe place.
+    // Rebind only the app's own Cronet/API images; never the bundled crypto
+    // libraries or libvcn (see mitmcat_image_filter). This filter also applies
+    // to frameworks loaded after us, via the add-image callback fishhook installs.
+    fishhook_set_image_filter(mitmcat_image_filter);
     struct rebinding binds[] = {
         {"SSL_CTX_set_custom_verify", (void *)my_SSL_CTX_set_custom_verify, NULL},
         {"SSL_set_custom_verify", (void *)my_SSL_set_custom_verify, NULL},
     };
     rebind_symbols(binds, sizeof(binds) / sizeof(binds[0]));
+#endif
 }

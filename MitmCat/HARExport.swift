@@ -59,10 +59,40 @@ struct HARExport {
         if let note = c.note, !note.isEmpty {
             entry["_note"] = note
         }
+        if let owner = CountryResolver.ownerCode(for: c), !owner.isEmpty {
+            entry["_ownerRegion"] = owner
+        }
+        let profiles = CountryResolver.profiles(for: c).filter { !$0.code.isEmpty }
+        if !profiles.isEmpty {
+            entry["_profiles"] = profiles.map {
+                [
+                    "uid": $0.uid,
+                    "uniqueId": $0.uniqueID,
+                    "nickname": $0.nickname,
+                    "region": $0.code,
+                    "country": CountryResolver.countryName($0.code),
+                ]
+            }
+        }
+        let pois = CountryResolver.pois(for: c)
+        if !pois.isEmpty {
+            entry["_pois"] = pois.map {
+                [
+                    "name": $0.name,
+                    "city": $0.city,
+                    "province": $0.province,
+                    "country": $0.country,
+                    "lat": $0.lat,
+                    "lng": $0.lng,
+                    "authorUid": $0.authorUID,
+                    "authorUniqueId": $0.authorUniqueID,
+                ]
+            }
+        }
         if let tls = c.tls {
             entry["_tls"] = tlsDictionary(tls)
         }
-        if c.method == "TLS" || c.method == "CONNECT" {
+        if c.isConnectionEvent {
             entry["_connectionEvent"] = true
         }
         if let messages = await webSocketMessages(for: c) {

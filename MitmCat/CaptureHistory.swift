@@ -79,6 +79,7 @@ struct FavoriteCapture: Codable, Identifiable, Hashable {
 
 enum HistoryPersistence {
     private static let maxSessions = 100
+    private static let maxTotalCaptures = 50_000
 
     private static var storageDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -120,7 +121,11 @@ enum HistoryPersistence {
     }
 
     static func saveSessions(_ sessions: [CaptureSession]) {
-        let trimmed = Array(sessions.prefix(maxSessions))
+        var total = 0
+        let trimmed = Array(sessions.prefix(maxSessions).prefix { session in
+            defer { total += session.captures.count }
+            return total < maxTotalCaptures
+        })
         guard let data = try? encoder.encode(trimmed) else { return }
         try? data.write(to: sessionsURL, options: [.atomic])
     }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -303,6 +304,11 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		outReq.Header.Del("Sec-Websocket-Extensions")
 	} else {
 		outReq.Header.Del("Http2-Settings")
+		// Advertise only gzip so the server does not reply with "ttzip" (zstd
+		// with a private dictionary we cannot read) or brotli. The reply is
+		// gunzipped below, leaving the capture and the app with readable bodies.
+		outReq.Header.Set("Accept-Encoding", "gzip")
+		outReq.Header.Del("Ttzip-Tlb")
 	}
 
 	resp, err := transport.RoundTrip(outReq)
@@ -339,7 +345,29 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// HTTP/3 would bypass the proxy.
 	w.Header().Del("Alt-Svc")
 	bodyAllowed := bodyAllowedForStatus(resp.StatusCode, r.Method)
-	if bodyAllowed && resp.ContentLength >= 0 {
+	// Transparently gunzip the reply. We advertised only gzip upstream, so this
+	// is the single encoding we expect; the app and the capture then both see
+	// plaintext. A body we cannot start decoding is relayed untouched.
+	bodyReader := io.Reader(resp.Body)
+	decoded := false
+	if bodyAllowed && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		if zr, zerr := gzip.NewReader(resp.Body); zerr == nil {
+			bodyReader = zr
+			decoded = true
+			defer zr.Close()
+		} else {
+			logf("gzip reader %s %s%s: %v", r.Method, host, r.URL.RequestURI(), zerr)
+		}
+	}
+	if decoded {
+		// The body is now identity: drop the stale framing from both the reply
+		// and the recorded headers, and note the encoding it arrived in.
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("Content-Length")
+		delete(c.RespHeaders, "Content-Encoding")
+		delete(c.RespHeaders, "Content-Length")
+		c.RespHeaders["X-Mitmcat-Decoded-From"] = []string{"gzip"}
+	} else if bodyAllowed && resp.ContentLength >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
 	} else if !bodyAllowed && r.Method != http.MethodHead && resp.StatusCode != http.StatusNotModified {
 		// HEAD and 304 describe the body they leave out; keep their length.
@@ -356,7 +384,7 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	var readErr, writeErr error
 	if bodyAllowed {
 		respBody = newBodyRecorder()
-		_, readErr, writeErr = copyWithFlush(w, respBody, resp.Body)
+		_, readErr, writeErr = copyWithFlush(w, respBody, bodyReader)
 	}
 	if len(resp.Trailer) > 0 {
 		c.RespTrailers = cloneHeader(resp.Trailer)
